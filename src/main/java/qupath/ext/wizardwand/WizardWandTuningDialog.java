@@ -66,7 +66,7 @@ public final class WizardWandTuningDialog {
 
         // Build the dialog
         var dialog = new Dialog<ButtonType>();
-        dialog.setTitle("Wizard Wand");
+        dialog.setTitle("Wizard Wand - Tune from selection");
         dialog.setHeaderText("Tune wand from selection");
 
         var statusLabel = new Label("Preparing...");
