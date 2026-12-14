@@ -111,6 +111,7 @@ Closes up small gaps left inside the selection so you don't have to chase them b
 - **Fill holes:** Toggle on/off. Default is on.
 - **Min hole size:** Only fill holes smaller than this area in square pixels. Default is 10,000. Set to 0 to fill all holes regardless of size.
 - **Alt+draw (subtract mode):** Hole filling is automatically skipped when you hold Alt to erase areas, so deliberately carved holes stay open.
+- **Existing holes are left alone:** Only holes made by the stroke you are drawing are filled. A hole that was already in the annotation before the stroke stays open; paint over it to close it. The same holds when erasing: small pieces that were already separate before the stroke are kept, and only fragments the stroke cut off are removed.
 
 </details>
 

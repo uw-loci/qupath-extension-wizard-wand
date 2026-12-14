@@ -10,7 +10,9 @@ import java.awt.image.DataBufferByte;
 import java.nio.ByteBuffer;
 import java.nio.DoubleBuffer;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.bytedeco.opencv.global.opencv_core.*;
 
@@ -40,7 +42,11 @@ import qupath.lib.gui.viewer.overlays.HierarchyOverlay;
 import qupath.lib.gui.viewer.overlays.PathOverlay;
 import qupath.lib.gui.viewer.tools.QuPathPenManager;
 import qupath.lib.gui.viewer.tools.handlers.BrushToolEventHandler;
+import qupath.lib.objects.PathObject;
+import qupath.lib.objects.PathObjectTools;
+import qupath.lib.gui.prefs.PathPrefs;
 import qupath.lib.regions.ImageRegion;
+import qupath.lib.roi.interfaces.ROI;
 import qupath.lib.roi.GeometryTools;
 import qupath.opencv.tools.OpenCVTools;
 
@@ -99,6 +105,8 @@ public class WizardWandEventHandler extends BrushToolEventHandler {
     private boolean shiftHeldDuringStroke = false; // Tracks if Shift was held at any point during the stroke
     private double lastDrawX, lastDrawY;
     private MouseEvent lastMouseEvent;
+    // ROIs, before the stroke, of the annotations the press could edit
+    private final Map<PathObject, ROI> roisAtPress = new IdentityHashMap<>();
 
     // --- Dwell expansion ---
     private final DwellExpansionTimer dwellTimer;
@@ -124,6 +132,7 @@ public class WizardWandEventHandler extends BrushToolEventHandler {
         shiftHeldDuringStroke = false;
         lastMouseEvent = null;
         pLast = null;
+        roisAtPress.clear();
         dwellTimer.stopDwell();
     }
 
@@ -148,6 +157,8 @@ public class WizardWandEventHandler extends BrushToolEventHandler {
 
     @Override
     public void mousePressed(MouseEvent e) {
+        if (e.isPrimaryButtonDown() && !e.isConsumed())
+            recordRoisAtPress(e);
         super.mousePressed(e);
         if (e.isPrimaryButtonDown() && !e.isConsumed()) {
             drawing = true;
@@ -194,6 +205,7 @@ public class WizardWandEventHandler extends BrushToolEventHandler {
 
     @Override
     public void mouseReleased(MouseEvent e) {
+        boolean postProcess = StrokePostProcessing.shouldRun(drawing, e.getButton());
         drawing = false;
         firstUpdateOfStroke = false;
         dwellTimer.stopDwell();
@@ -202,12 +214,13 @@ public class WizardWandEventHandler extends BrushToolEventHandler {
 
         // Post-stroke processing on the final accumulated annotation.
         var viewer = getViewer();
-        if (viewer != null) {
+        if (postProcess && viewer != null) {
             var selected = viewer.getSelectedObject();
             if (selected != null && selected.isAnnotation() && selected.isEditable()
                     && selected.hasROI() && selected.getROI().isArea()) {
                 var roi = selected.getROI();
                 var geom = roi.getGeometry();
+                var atPress = geometryAtPress(selected);
                 boolean changed = false;
                 boolean subtract = isSubtractMode(e);
 
@@ -219,17 +232,15 @@ public class WizardWandEventHandler extends BrushToolEventHandler {
                         // dual of hole filling -- holes are small voids inside
                         // a region; islands are small pieces outside the main
                         // region after a chunk was removed.
-                        geom = removeSmallIslands(geom, minSize);
-                        changed = true;
+                        var cleaned = StrokePostProcessing.removeNewIslands(geom, atPress, minSize);
+                        if (cleaned != geom) {
+                            geom = cleaned;
+                            changed = true;
+                        }
                     } else {
                         // Add mode: fill small holes formed by union of
                         // multiple drag strokes.
-                        Geometry filled;
-                        if (minSize <= 0) {
-                            filled = GeometryTools.fillHoles(geom);
-                        } else {
-                            filled = GeometryTools.removeInteriorRings(geom, minSize);
-                        }
+                        Geometry filled = StrokePostProcessing.fillNewHoles(geom, atPress, minSize);
                         if (filled != geom && !filled.isEmpty()) {
                             geom = filled;
                             changed = true;
@@ -263,7 +274,41 @@ public class WizardWandEventHandler extends BrushToolEventHandler {
         }
 
         shiftHeldDuringStroke = false;
+        roisAtPress.clear();
         super.mouseReleased(e);
+    }
+
+    /**
+     * Record the ROI of every annotation the press could go on to edit: the selected
+     * object and the objects under the cursor.
+     */
+    private void recordRoisAtPress(MouseEvent e) {
+        roisAtPress.clear();
+        var viewer = getViewer();
+        var hierarchy = viewer == null ? null : viewer.getHierarchy();
+        if (hierarchy == null)
+            return;
+        var selected = viewer.getSelectedObject();
+        if (selected != null && selected.hasROI())
+            roisAtPress.put(selected, selected.getROI());
+        var p = viewer.componentPointToImagePoint(e.getX(), e.getY(), null, false);
+        double tolerance = Math.max(
+                PathPrefs.pointRadiusProperty().get() * viewer.getDownsampleFactor(),
+                viewer.getMaxROIHandleSize());
+        for (PathObject pathObject : PathObjectTools.getObjectsForLocation(
+                hierarchy, p.getX(), p.getY(), viewer.getZPosition(), viewer.getTPosition(), tolerance)) {
+            if (pathObject.hasROI())
+                roisAtPress.put(pathObject, pathObject.getROI());
+        }
+    }
+
+    /**
+     * @param pathObject the annotation being edited
+     * @return its geometry before the current stroke, or null if it did not exist then
+     */
+    private Geometry geometryAtPress(PathObject pathObject) {
+        ROI roi = roisAtPress.get(pathObject);
+        return roi == null || !roi.isArea() ? null : roi.getGeometry();
     }
 
     // --- Core wand logic ---
@@ -295,20 +340,17 @@ public class WizardWandEventHandler extends BrushToolEventHandler {
 
         var roi = selected.getROI();
         var geom = roi.getGeometry();
+        var atPress = geometryAtPress(selected);
         int minSize = WizardWandParameters.getMinHoleSize();
         boolean subtract = isSubtractMode(e);
         Geometry processed;
 
         if (subtract) {
             // Remove small islands (fragments left by erasing)
-            processed = removeSmallIslands(geom, minSize);
+            processed = StrokePostProcessing.removeNewIslands(geom, atPress, minSize);
         } else {
             // Fill small holes formed by the union step
-            if (minSize <= 0) {
-                processed = GeometryTools.fillHoles(geom);
-            } else {
-                processed = GeometryTools.removeInteriorRings(geom, minSize);
-            }
+            processed = StrokePostProcessing.fillNewHoles(geom, atPress, minSize);
         }
 
         if (processed != geom && !processed.isEmpty()) {
@@ -596,44 +638,6 @@ public class WizardWandEventHandler extends BrushToolEventHandler {
      * they did not reliably honor the Mat's row stride. The indexer owns that
      * stride accounting.
      */
-    /**
-     * Remove disconnected polygon fragments smaller than {@code minArea}
-     * square pixels from a geometry. If the geometry is a single Polygon
-     * it is returned unchanged (we never delete the entire annotation).
-     * If minArea is 0 or negative, all islands are removed and only the
-     * largest polygon is kept.
-     */
-    private static Geometry removeSmallIslands(Geometry geom, int minArea) {
-        int n = geom.getNumGeometries();
-        if (n <= 1)
-            return geom;
-
-        // Collect polygons that are large enough to keep
-        List<Geometry> kept = new ArrayList<>();
-        double largestArea = 0;
-        int largestIdx = 0;
-        for (int i = 0; i < n; i++) {
-            Geometry part = geom.getGeometryN(i);
-            double area = part.getArea();
-            if (area > largestArea) {
-                largestArea = area;
-                largestIdx = i;
-            }
-            if (minArea <= 0 || area >= minArea) {
-                kept.add(part);
-            }
-        }
-        // Always keep at least the largest piece
-        if (kept.isEmpty()) {
-            kept.add(geom.getGeometryN(largestIdx));
-        }
-        if (kept.size() == n)
-            return geom; // nothing removed
-        if (kept.size() == 1)
-            return kept.getFirst();
-        return geom.getFactory().buildGeometry(kept);
-    }
-
     private void writeDiskMask(int radius) {
         int width = W + 2;            // 151
         int cx = W / 2 + 1;            // disk center matches seed in mask coords
